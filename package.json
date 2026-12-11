@@ -1,0 +1,50 @@
+{
+  "name": "@roor-ai/cli",
+  "version": "0.1.0",
+  "description": "Make pictures, video, audio and 3D with roor from your terminal.",
+  "license": "MIT",
+  "author": "Neevai Supercloud Pvt. Ltd.",
+  "homepage": "https://github.com/roor-ai/roor-cli#readme",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/roor-ai/roor-cli.git"
+  },
+  "bugs": {
+    "url": "https://github.com/roor-ai/roor-cli/issues"
+  },
+  "keywords": [
+    "roor",
+    "mcp",
+    "cli",
+    "image",
+    "video",
+    "generative"
+  ],
+  "type": "module",
+  "bin": {
+    "roor": "dist/cli.js"
+  },
+  "files": [
+    "dist",
+    "README.md",
+    "LICENSE"
+  ],
+  "engines": {
+    "node": ">=20"
+  },
+  "scripts": {
+    "build": "rm -rf dist && tsc -p tsconfig.build.json && chmod +x dist/cli.js",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run",
+    "prepack": "npm run build"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/client": "2.5.0",
+    "open": "^11.0.4"
+  },
+  "devDependencies": {
+    "@types/node": "^22.20.8",
+    "typescript": "^7.0.2",
+    "vitest": "^5.1.2"
+  }
+}
