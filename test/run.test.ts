@@ -255,10 +255,86 @@ describe("a killed and retried command does not charge twice", () => {
     expect(ids.size).toBe(2);
   });
 
+  it("'still being started' is waited out with the same id, and the request is kept", async () => {
+    let n = 0;
+    const h = await harness({
+      generate_video: () => {
+        if (++n <= 2)
+          throw new ToolRefusal({ code: "rate_limited", message: "This request is still being started.", retry_after_seconds: 5 });
+        return take({ kind: "video" });
+      },
+    });
+    expect(await run(["video", "x"], h.deps)).toBe(EXIT.OK);
+    expect(new Set(h.calls.map((c) => c.args.request_id)).size).toBe(1);
+    expect(n).toBe(3);
+  });
+
+  it("an answer cut off mid-way keeps the request for the next run", async () => {
+    let fail = true;
+    const h = await harness({
+      generate_video: () => {
+        if (fail) throw new CliError("terminated", EXIT.ERROR, "error");
+        return take({ kind: "video" });
+      },
+    });
+    expect(await run(["video", "x"], h.deps)).toBe(EXIT.ERROR);
+    fail = false;
+    expect(await run(["video", "x"], h.deps)).toBe(EXIT.OK);
+    const ids = h.calls.map((c) => c.args.request_id);
+    expect(ids[0]).toBe(ids.at(-1));
+  });
+
+  it("request_conflict keeps the request (something started under that id)", async () => {
+    const h = await harness({ generate_video: refuse("request_conflict") });
+    await run(["video", "x"], h.deps);
+    expect((await readdir(join(h.dir, "pending"))).filter((n) => n.endsWith(".json"))).toHaveLength(1);
+  });
+
+  it("two of the same command running at once are two requests", async () => {
+    let release!: () => void;
+    const gate = new Promise<void>((r) => (release = r));
+    let calls = 0;
+    const h = await harness({ generate_image: () => ({ takes: [take({ id: `t${++calls}` })] }) });
+    const slow = { ...h.deps, connect: async () => { await gate; return h.deps.connect(); } };
+    const a = run(["image", "logo"], slow);
+    await new Promise((r) => setTimeout(r, 30));
+    const b = run(["image", "logo"], h.deps);
+    await b;
+    release();
+    await a;
+    expect(new Set(h.calls.map((c) => c.args.request_id)).size).toBe(2);
+  });
+
   it("--request-id is used as given", async () => {
     const h = await harness({ generate_image: () => ({ takes: [take()] }) });
     await run(["image", "x", "--request-id", "mine-1"], h.deps);
     expect(h.calls[0]!.args.request_id).toBe("mine-1");
+  });
+
+  it("several files: each uploaded once, all remembered for the retry", async () => {
+    let n = 0;
+    const h = await harness({
+      create_upload: () => ({ upload_url: "https://up.example/x", method: "PUT", headers: {}, key: `k${++n}` }),
+      complete_upload: (a) => ({ asset: { id: `asset_${a.key}` } }),
+      generate_image: () => {
+        throw new CliError("lost", EXIT.ERROR, "network");
+      },
+    });
+    const files = ["a.png", "b.png", "c.png"].map((f) => join(h.dir, f));
+    for (const f of files) await writeFile(f, f);
+    const args = ["image", "x", ...files.flatMap((f) => ["--ref", f]), "--ref", files[0]!];
+    await run(args, h.deps);
+    expect(h.calls.filter((c) => c.name === "create_upload")).toHaveLength(3);
+    await run(args, h.deps);
+    expect(h.calls.filter((c) => c.name === "create_upload")).toHaveLength(3);
+  });
+
+  it("a missing file is a usage error before anything is uploaded", async () => {
+    const h = await harness({});
+    const f = join(h.dir, "real.png");
+    await writeFile(f, "x");
+    expect(await run(["image", "x", "--ref", f, "--ref", join(h.dir, "typo.png")], h.deps)).toBe(EXIT.USAGE);
+    expect(h.calls).toEqual([]);
   });
 
   it("uploads made by the first run are reused, not repeated", async () => {
@@ -280,7 +356,39 @@ describe("a killed and retried command does not charge twice", () => {
   });
 });
 
+describe("waiting", () => {
+  it("a blip while waiting is waited out", async () => {
+    let n = 0;
+    const h = await harness({
+      generate_video: () => take({ kind: "video", status: "running" }),
+      get_generation: () => {
+        if (++n === 1) throw new CliError("lost", EXIT.ERROR, "network");
+        return take({ kind: "video" });
+      },
+    });
+    expect(await run(["video", "x"], h.deps)).toBe(EXIT.OK);
+  });
+
+  it("roor out of reach while waiting: the take is printed and the exit is 6", async () => {
+    const h = await harness({
+      generate_video: () => take({ kind: "video", status: "running" }),
+      get_generation: () => {
+        throw new CliError("lost", EXIT.ERROR, "network");
+      },
+    });
+    expect(await run(["video", "x", "--json"], h.deps)).toBe(EXIT.TIMED_OUT);
+    expect(JSON.parse(h.out.join("\n")).id).toBe("t1");
+  });
+});
+
 describe("take, cancel, upload, logout", () => {
+  it("--json never prints plain words on stdout", async () => {
+    const h = await harness({ list_workspaces: () => ({ workspaces: [{ id: "w1", name: "Team" }] }) });
+    await run(["workspace", "use", "w1", "--json"], h.deps);
+    await run(["workspace", "clear", "--json"], h.deps);
+    for (const o of h.out) expect(() => JSON.parse(o)).not.toThrow();
+  });
+
   it("take --wait follows to the end", async () => {
     let polls = 0;
     const h = await harness({

@@ -114,7 +114,7 @@ On anything that makes a take:
 
 ### Never charged twice
 
-Every command that spends sends one `request_id`, and keeps it across its own retries. If a command is stopped before it finishes (Ctrl-C, a lost connection, a closed laptop) and you run the same command again within a day, it sends the same `request_id` and reuses the files it already uploaded, so roor hands back the take it already started instead of charging again. Once a command has finished, the next run is a new take. Pass `--request-id` to control this yourself.
+Every command that spends sends one `request_id`, and keeps it across its own retries. If a command is stopped before its take is finished (Ctrl-C, a lost connection, a closed laptop, `--timeout` running out) and you run the same command again within a day, it sends the same `request_id` and reuses the files it already uploaded, so roor hands back the take it already started instead of charging again. Once the take has finished or failed, or `--async` has printed its id, the next run is a new take. The same command running in two windows at once is two takes. Signing in again starts a new connection, which cannot recognise a take started under the old one: after `roor login`, check `roor takes` before rerunning a stopped command. Pass `--request-id` to control all this yourself.
 
 ## Exit codes
 

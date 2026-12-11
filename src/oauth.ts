@@ -73,7 +73,11 @@ async function tokenCall(
   try {
     return await postForm(f, endpoint, fields);
   } catch (e) {
-    throw new CliError(networkMessage(e, new URL(endpoint).host), EXIT.ERROR);
+    throw new CliError(
+      networkMessage(e, new URL(endpoint).host),
+      EXIT.ERROR,
+      "network"
+    );
   }
 }
 
@@ -292,11 +296,18 @@ export async function deviceLogin(
         "The code expired before it was approved. Run roor login --device again.",
         EXIT.ERROR
       );
-    const r = await tokenCall(f, d.token_endpoint, {
-      grant_type: "urn:ietf:params:oauth:grant-type:device_code",
-      device_code: deviceCode,
-      client_id: CLIENT_ID,
-    });
+    let r;
+    try {
+      r = await tokenCall(f, d.token_endpoint, {
+        grant_type: "urn:ietf:params:oauth:grant-type:device_code",
+        device_code: deviceCode,
+        client_id: CLIENT_ID,
+      });
+    } catch (e) {
+      // A blip while polling: keep polling until the code runs out.
+      if (e instanceof CliError && e.code === "network") continue;
+      throw e;
+    }
     if (r.status === 200) return readTokens(r.body);
     switch (r.body.error) {
       case "authorization_pending":

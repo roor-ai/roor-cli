@@ -121,40 +121,32 @@ function statusOf(e: unknown): number | undefined {
   return undefined;
 }
 
-/** Turn whatever the SDK threw into the CLI's words. Never a token. */
+/**
+ * Turn whatever the SDK threw into the CLI's words. Never a token. The
+ * HTTP status decides first; words only when there is none. Anything
+ * that may be a lost answer is labelled "network" so the command retries
+ * with the same request_id.
+ */
 export function sdkError(e: unknown, host: string): CliError {
   if (e instanceof CliError) return e;
   const status = statusOf(e);
   const msg = String((e as Error)?.message ?? "");
-  if (status === 401 || /\b401\b|unauthori[sz]ed/i.test(msg))
-    return signInNeeded(
-      "roor did not accept this sign-in. Run: roor login"
-    );
-  if (status === 403 || /insufficient_scope|\b403\b/.test(msg))
+  const scopeWords = /insufficient[_ ]scope/i.test(msg);
+  if (status === 401 || (status === undefined && !scopeWords && /\b401\b|unauthori[sz]ed/i.test(msg)))
+    return signInNeeded("roor did not accept this sign-in. Run: roor login");
+  if (status === 403 || (status === undefined && scopeWords))
     return signInNeeded(
       "This sign-in is not allowed to do that. Run roor login and approve everything it asks."
     );
   if (status === 429)
-    return new CliError(
-      "Too many requests. Wait a minute and try again.",
-      EXIT.ERROR,
-      "rate_limited"
-    );
+    return new CliError("Too many requests. Wait a minute and try again.", EXIT.ERROR, "network");
   if (status !== undefined && status >= 500)
-    return new CliError(
-      "roor had a problem on its side. Try again in a moment.",
-      EXIT.ERROR,
-      "network"
-    );
+    return new CliError("roor had a problem on its side. Try again in a moment.", EXIT.ERROR, "network");
+  if (status !== undefined)
+    return new CliError(`roor answered ${status}. Try again in a moment.`, EXIT.ERROR, "network");
   if (/timed? ?out/i.test(msg))
-    return new CliError(
-      `roor did not answer in time (${host}). Try again.`,
-      EXIT.ERROR,
-      "network"
-    );
-  if (/fetch failed|ECONN|ENOTFOUND|EAI_AGAIN|socket|network/i.test(msg))
-    return new CliError(networkMessage(e, host), EXIT.ERROR, "network");
-  return new CliError(msg || "Something went wrong.", EXIT.ERROR);
+    return new CliError(`roor did not answer in time (${host}). Try again.`, EXIT.ERROR, "network");
+  return new CliError(networkMessage(e, host), EXIT.ERROR, "network");
 }
 
 /** The real thing: the official MCP client over Streamable HTTP. */

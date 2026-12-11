@@ -4,6 +4,13 @@ import { signInNeeded } from "./exit.js";
 import { run } from "./run.js";
 import { Tokens, connectTools } from "./session.js";
 
+// `roor takes | head -1`: a closed pipe ends the command quietly.
+for (const stream of [process.stdout, process.stderr])
+  stream.on("error", (e: NodeJS.ErrnoException) => {
+    if (e.code === "EPIPE") process.exit(process.exitCode ?? 0);
+    throw e;
+  });
+
 const env = process.env;
 const dir = configDir();
 

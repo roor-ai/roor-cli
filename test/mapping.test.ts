@@ -120,6 +120,7 @@ describe("roor video", () => {
       mode: "extend",
       source_generation_id: "t1",
     });
+    expect(plan(M.video, ["x", "--extend", "take:t3"]).args.source_generation_id).toBe("t3");
     expect(plan(M.video, ["x", "--edit", "t2", "--audio"]).args).toMatchObject({
       mode: "edit",
       source_generation_id: "t2",

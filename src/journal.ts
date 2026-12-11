@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from "node:crypto";
-import { readFile, unlink, readdir, stat } from "node:fs/promises";
+import { mkdir, open as openFile, readFile, unlink, readdir, stat } from "node:fs/promises";
 import { join } from "node:path";
 import { writeFileAtomic } from "./fsutil.js";
 import type { RefMemo, ToolRef } from "./refs.js";
@@ -48,21 +48,81 @@ export function intentKey(parts: Record<string, unknown>): string {
     .slice(0, 32);
 }
 
+/** Is a process with this id running? (Signal 0 only asks.) */
+function alive(pid: number): boolean {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (e) {
+    return (e as NodeJS.ErrnoException).code === "EPERM";
+  }
+}
+
+/** Entries left by commands that were stopped. */
+export async function hasPending(dir: string): Promise<boolean> {
+  try {
+    return (await readdir(join(dir, "pending"))).some((n) => n.endsWith(".json"));
+  } catch {
+    return false;
+  }
+}
+
 export class Journal {
-  private readonly path: string;
+  private path: string;
+  private claim: string;
   private entry: Pending | null = null;
+  private writes: Promise<void> = Promise.resolve();
+  private claimed = false;
 
   constructor(
-    dir: string,
+    private readonly dir: string,
     private readonly key: string,
     private readonly now: () => number = Date.now
   ) {
     this.path = join(dir, "pending", `${key}.json`);
+    this.claim = join(dir, "pending", `${key}.run`);
   }
 
-  /** The earlier run's entry, or a new one. `resumed` says which. */
-  async open(): Promise<{ entry: Pending; resumed: boolean }> {
+  /**
+   * Claim the command's entry for this process. A live process already
+   * holding it means the same command is running twice on purpose (two
+   * variations): this run gets its own, new request.
+   */
+  private async takeClaim(): Promise<boolean> {
+    await mkdir(join(this.dir, "pending"), { recursive: true, mode: 0o700 });
+    for (let i = 0; i < 3; i++) {
+      try {
+        const fh = await openFile(this.claim, "wx", 0o600);
+        await fh.writeFile(String(process.pid));
+        await fh.close();
+        this.claimed = true;
+        return true;
+      } catch (e) {
+        if ((e as NodeJS.ErrnoException).code !== "EEXIST") throw e;
+        const pid = Number(await readFile(this.claim, "utf8").catch(() => ""));
+        if (alive(pid)) return false; // our own pid: another run in this process
+        await unlink(this.claim).catch(() => {});
+      }
+    }
+    return false;
+  }
+
+  /**
+   * The earlier run's entry, or a new one. `resumed`: it is the earlier
+   * run's; `busy`: the same command is running elsewhere, so this run is
+   * a separate request.
+   */
+  async open(): Promise<{ entry: Pending; resumed: boolean; busy: boolean }> {
     await this.sweep();
+    if (!(await this.takeClaim())) {
+      const own = `${this.key}-${randomUUID().slice(0, 8)}`;
+      this.path = join(this.dir, "pending", `${own}.json`);
+      this.claim = join(this.dir, "pending", `${own}.run`);
+      await this.takeClaim();
+      this.entry = { request_id: `cli_${randomUUID()}`, created_at: this.now(), refs: {} };
+      return { entry: this.entry, resumed: false, busy: true };
+    }
     try {
       const raw = JSON.parse(await readFile(this.path, "utf8")) as Pending;
       if (
@@ -71,7 +131,7 @@ export class Journal {
         this.now() - raw.created_at < PENDING_TTL_MS
       ) {
         this.entry = { ...raw, refs: raw.refs ?? {} };
-        return { entry: this.entry, resumed: true };
+        return { entry: this.entry, resumed: true, busy: false };
       }
     } catch {
       // none, or unreadable: start fresh
@@ -81,12 +141,17 @@ export class Journal {
       created_at: this.now(),
       refs: {},
     };
-    return { entry: this.entry, resumed: false };
+    return { entry: this.entry, resumed: false, busy: false };
   }
 
-  async save(): Promise<void> {
-    if (this.entry)
-      await writeFileAtomic(this.path, JSON.stringify(this.entry), 0o600);
+  /** Saves run one after another, so a later state never loses to an earlier one. */
+  save(): Promise<void> {
+    const snapshot = this.entry ? JSON.stringify(this.entry) : null;
+    this.writes = this.writes.then(async () => {
+      if (snapshot !== null && this.entry)
+        await writeFileAtomic(this.path, snapshot, 0o600);
+    });
+    return this.writes;
   }
 
   async remember(key: string, ref: ToolRef): Promise<void> {
@@ -97,7 +162,16 @@ export class Journal {
 
   /** The command is over: the next run is a new request. */
   async close(): Promise<void> {
+    await this.writes.catch(() => {});
+    this.entry = null;
     await unlink(this.path).catch(() => {});
+  }
+
+  /** This process is done with the entry (kept or not). */
+  async release(): Promise<void> {
+    await this.writes.catch(() => {});
+    if (this.claimed) await unlink(this.claim).catch(() => {});
+    this.claimed = false;
   }
 
   /** Old entries are dropped so the folder stays small. */
@@ -110,7 +184,7 @@ export class Journal {
       return;
     }
     await Promise.all(
-      names.map(async (n) => {
+      names.filter((n) => n.endsWith(".json")).map(async (n) => {
         const p = join(dir, n);
         const s = await stat(p).catch(() => null);
         if (s && this.now() - s.mtimeMs > PENDING_TTL_MS)

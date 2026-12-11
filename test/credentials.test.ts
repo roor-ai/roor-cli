@@ -141,6 +141,13 @@ describe("lock", () => {
     expect(await readdir(dir)).toEqual([]);
   });
 
+  it("takes over at once a lock whose holder is gone", async () => {
+    const dir = await tmp();
+    const lock = join(dir, "x.lock");
+    await writeFile(lock, "2147483646 2026-12-11T00:00:00Z"); // no such process
+    expect(await withLock(lock, async () => "ran", { waitMs: 50 })).toBe("ran");
+  });
+
   it("takes over a lock left by a process that died", async () => {
     const dir = await tmp();
     const lock = join(dir, "x.lock");
@@ -153,7 +160,7 @@ describe("lock", () => {
   it("gives up waiting on a live lock", async () => {
     const dir = await tmp();
     const lock = join(dir, "x.lock");
-    await writeFile(lock, "12345");
+    await writeFile(lock, String(process.pid)); // a holder that is running
     await expect(withLock(lock, async () => "ran", { waitMs: 50, pollMs: 10 })).rejects.toThrow(
       /Another roor command/
     );

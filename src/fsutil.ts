@@ -1,6 +1,15 @@
 import { randomBytes } from "node:crypto";
-import { mkdir, open, rename, unlink, chmod, stat } from "node:fs/promises";
+import { mkdir, open, readFile, rename, unlink, chmod, stat } from "node:fs/promises";
 import { dirname, join } from "node:path";
+
+function running(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (e) {
+    return (e as NodeJS.ErrnoException).code === "EPERM";
+  }
+}
 
 /**
  * Write a file so a reader sees the old content or the new, never half:
@@ -57,7 +66,7 @@ export interface LockOptions {
 export async function withLock<T>(
   path: string,
   fn: () => Promise<T>,
-  { staleMs = 30_000, waitMs = 20_000, pollMs = 100 }: LockOptions = {}
+  { staleMs = 30_000, waitMs = 45_000, pollMs = 100 }: LockOptions = {}
 ): Promise<T> {
   await mkdir(dirname(path), { recursive: true, mode: 0o700 });
   const started = Date.now();
@@ -73,7 +82,11 @@ export async function withLock<T>(
         (s) => Date.now() - s.mtimeMs,
         () => 0
       );
-      if (age > staleMs) {
+      // A holder that is gone (killed mid-refresh) frees the lock at once.
+      const pid = Number(
+        (await readFile(path, "utf8").catch(() => "")).split(" ")[0]
+      );
+      if (age > staleMs || (pid > 0 && pid !== process.pid && !running(pid))) {
         await unlink(path).catch(() => {});
         continue;
       }

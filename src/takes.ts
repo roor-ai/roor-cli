@@ -67,6 +67,13 @@ export interface WaitOptions {
   timeoutMs: number;
   say: (line: string) => void;
   now?: () => number;
+  sleep?: (ms: number) => Promise<void>;
+}
+
+/** Failures worth waiting out while following a take. */
+function passing(e: unknown): boolean {
+  const code = (e as { code?: string })?.code;
+  return code === "network" || code === "unavailable" || code === "rate_limited";
 }
 
 /**
@@ -76,8 +83,14 @@ export interface WaitOptions {
 export async function waitForTakes(
   tools: Tools,
   takes: Take[],
-  { timeoutMs, say, now = Date.now }: WaitOptions
+  {
+    timeoutMs,
+    say,
+    now = Date.now,
+    sleep = (ms) => new Promise((r) => setTimeout(r, ms)),
+  }: WaitOptions
 ): Promise<Take[]> {
+  let failures = 0;
   const deadline = now() + timeoutMs;
   const current = new Map(takes.map((t) => [t.id, t]));
   const lastSaid = new Map<string, string>();
@@ -89,11 +102,27 @@ export async function waitForTakes(
     if (left <= 0) break;
     for (const t of open) {
       const wait = Math.max(0, Math.min(50, Math.floor((deadline - now()) / 1000)));
-      const r = await tools.call(
-        "get_generation",
-        { id: t.id, wait_seconds: wait },
-        { timeoutMs: (wait + 30) * 1000 }
-      );
+      let r;
+      try {
+        r = await tools.call(
+          "get_generation",
+          { id: t.id, wait_seconds: wait },
+          { timeoutMs: (wait + 30) * 1000 }
+        );
+        failures = 0;
+      } catch (e) {
+        // A blip while waiting does not lose the take: wait and ask again;
+        // if roor stays out of reach, stop as if the time were up (the
+        // take is printed and the exit is 6).
+        if (!passing(e)) throw e;
+        if (++failures >= 6 || deadline - now() <= 0) {
+          say(`Lost touch with roor while waiting for take ${t.id}.`);
+          return takes.map((x) => current.get(x.id)!);
+        }
+        say("roor did not answer; asking again…");
+        await sleep(Math.min(10_000, failures * 2000));
+        break;
+      }
       const next = r.structured as unknown as Take;
       current.set(t.id, next);
       const line = statusLine(next);
@@ -156,10 +185,18 @@ export async function downloadTake(
         `Take ${t.id} has no download link for output ${i + 1}. Open it in the studio.`,
         EXIT.ERROR
       );
-    const ext = EXT_FOR_MIME[o.mime] ?? o.mime.split("/")[1]?.replace(/[^a-z0-9]/gi, "") ?? "bin";
-    const base = t.outputs.length > 1 ? `roor-${t.id}-${i + 1}` : `roor-${t.id}`;
+    const ext =
+      EXT_FOR_MIME[o.mime] ??
+      (o.mime.split("/")[1]?.replace(/[^a-z0-9]/gi, "").slice(0, 8) || "bin");
+    // The name is built only from safe characters, so whatever the
+    // server sends cannot point outside the folder.
+    const id = t.id.replace(/[^A-Za-z0-9_-]/g, "").slice(0, 64) || "take";
+    const base = t.outputs.length > 1 ? `roor-${id}-${i + 1}` : `roor-${id}`;
     const path = await freeName(dir, base, ext);
     const part = `${path}.part`;
+    // A part left by a killed download (or a link someone put there) is
+    // removed, never written through.
+    await unlink(part).catch(() => {});
     let res: Response;
     try {
       res = await fetchWithTimeout(f, o.download_url, {}, 30 * 60_000);
@@ -175,7 +212,8 @@ export async function downloadTake(
     try {
       await pipeline(
         Readable.fromWeb(res.body as unknown as WebReadableStream),
-        createWriteStream(part, { mode: 0o644 })
+        // wx: never write through a file (or link) already there.
+        createWriteStream(part, { mode: 0o644, flags: "wx" })
       );
       await rename(part, path);
     } catch (e) {

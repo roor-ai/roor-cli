@@ -31,7 +31,7 @@ import {
 } from "./exit.js";
 import { HELP, MAIN_HELP } from "./help.js";
 import type { Fetch } from "./http.js";
-import { Journal, intentKey } from "./journal.js";
+import { Journal, hasPending, intentKey } from "./journal.js";
 import * as M from "./mapping.js";
 import {
   deviceLogin,
@@ -43,12 +43,13 @@ import {
   classifyRef,
   fileExists,
   memoKey,
+  mimeOf,
   resolveRef,
   uploadFile,
   type RefMemo,
   type ToolRef,
 } from "./refs.js";
-import { isTransient, type ToolResult, type Tools } from "./session.js";
+import { ToolRefusal, isTransient, type ToolResult, type Tools } from "./session.js";
 import {
   costLine,
   credits,
@@ -89,7 +90,13 @@ interface Ctx extends Deps {
 
 const DEFAULT_TIMEOUT_S = 600;
 
-/** One more try (twice) on our-side failures; the request_id stays. */
+/**
+ * Retries with the same arguments (so the same request_id): twice more
+ * on a lost or broken answer, and for up to three minutes when roor says
+ * "ask again in N seconds" (a request still being started, or a full
+ * bucket). A request still being started may already have charged, so
+ * giving up there would invite a second charge on the next run.
+ */
 async function callRetrying(
   ctx: Ctx,
   name: string,
@@ -97,15 +104,45 @@ async function callRetrying(
   timeoutMs?: number
 ): Promise<ToolResult> {
   const tools = await ctx.tools();
-  for (let attempt = 1; ; attempt++) {
+  let lost = 0;
+  let waited = 0;
+  for (;;) {
     try {
       return await tools.call(name, args, { timeoutMs });
     } catch (e) {
-      if (attempt >= 3 || !isTransient(e)) throw e;
+      const after = retryAfterSeconds(e);
+      if (after !== undefined && waited + after <= 180) {
+        ctx.say(`roor asked to try again in ${after} s; waiting…`);
+        waited += after;
+        await ctx.sleep(after * 1000);
+        continue;
+      }
+      if (++lost >= 3 || !isTransient(e)) throw e;
       ctx.say("roor did not answer; trying again with the same request…");
-      await ctx.sleep(attempt * 2000);
+      await ctx.sleep(lost * 2000);
     }
   }
+}
+
+function retryAfterSeconds(e: unknown): number | undefined {
+  if (!(e instanceof ToolRefusal) || e.code !== "rate_limited") return undefined;
+  const s = Number(e.structured.retry_after_seconds);
+  return Number.isFinite(s) && s > 0 ? Math.min(60, Math.ceil(s)) : undefined;
+}
+
+/**
+ * Whether a failed spending call certainly started nothing, so the next
+ * run may be a new request. Only roor's own refusals say so, and not all
+ * of them: "unavailable" may follow a start, "rate_limited" can mean the
+ * request is still being started, and "request_conflict" means something
+ * already started under this id. A local usage mistake (before anything
+ * was sent) also starts nothing. Everything else (a lost answer, a
+ * network or sign-in failure) keeps the request for the next run.
+ */
+function startedNothing(e: unknown): boolean {
+  if (e instanceof ToolRefusal)
+    return !["unavailable", "rate_limited", "request_conflict"].includes(e.code);
+  return e instanceof CliError && e.exitCode === EXIT.USAGE;
 }
 
 function printJson(ctx: Ctx, v: unknown) {
@@ -117,7 +154,13 @@ function printJson(ctx: Ctx, v: unknown) {
 type Walker = (v: Record<string, unknown>) => Promise<unknown> | unknown;
 
 async function walk(v: unknown, at: Walker): Promise<unknown> {
-  if (Array.isArray(v)) return Promise.all(v.map((x) => walk(x, at)));
+  // One at a time: uploads in parallel would race on the journal and
+  // upload the same file twice.
+  if (Array.isArray(v)) {
+    const out: unknown[] = [];
+    for (const x of v) out.push(await walk(x, at));
+    return out;
+  }
   if (v && typeof v === "object") {
     const o = v as Record<string, unknown>;
     if ("$ref" in o || "$voice" in o || "$file" in o) return at(o);
@@ -137,12 +180,31 @@ async function intentOf(args: Record<string, unknown>): Promise<unknown> {
   });
 }
 
+/** Every local file the plan names exists and is a kind roor takes. */
+async function checkFiles(args: Record<string, unknown>): Promise<void> {
+  await walk(args, async (o) => {
+    if (typeof o.$file === "string") {
+      if (!(await fileExists(o.$file))) throw usage(`No such file: ${o.$file}`);
+      return o;
+    }
+    const raw = String(o.$ref ?? o.$voice);
+    const input = classifyRef(raw, await fileExists(raw));
+    if (input.kind === "path") {
+      if (!(await fileExists(input.path))) throw usage(`No such file: ${input.path}`);
+      if (!mimeOf(input.path))
+        throw usage(`roor cannot tell what kind of file ${input.path} is. Use a picture, video, audio or 3D file.`);
+    }
+    return o;
+  });
+}
+
 async function resolvePlan(
   ctx: Ctx,
   args: Record<string, unknown>,
   memo: RefMemo,
   remember: (key: string, ref: ToolRef) => Promise<void>
 ): Promise<Record<string, unknown>> {
+  await checkFiles(args);
   const tools = await ctx.tools();
   const say = (l: string) => ctx.say(l);
   return (await walk(args, async (o) => {
@@ -183,7 +245,11 @@ async function applyDefaultWorkspace(ctx: Ctx, cmd: M.Command, plan: M.Plan) {
 
 async function estimate(ctx: Ctx, plan: M.Plan): Promise<ExitCode> {
   const memo: RefMemo = {};
-  const args = await resolvePlan(ctx, M.toEstimate(plan), memo, async () => {});
+  const est = M.toEstimate(plan);
+  // The price does not depend on the words; estimate_cost reads at most
+  // 5,000 characters of them.
+  if (typeof est.prompt === "string") est.prompt = est.prompt.slice(0, 5000);
+  const args = await resolvePlan(ctx, est, memo, async () => {});
   const r = await callRetrying(ctx, "estimate_cost", args);
   const e = r.structured as {
     credits: number;
@@ -215,10 +281,10 @@ async function make(ctx: Ctx, cmd: M.Command, argv: string[]): Promise<ExitCode>
   const plan = cmd.build(v, positionals);
   await applyDefaultWorkspace(ctx, cmd, plan);
   const timeoutMs = timeoutOf(v);
-  const out = str(v, "output");
-  const dir = out ? await outputDir(out) : undefined;
   if (v["dry-run"]) return estimate(ctx, plan);
+  const out = str(v, "output");
   if (v.async && out) throw usage("Use --async or -o, not both.");
+  const dir = out ? await outputDir(out) : undefined;
 
   // One request_id per command, kept across its own retries and across
   // a killed run of the same command (journal.ts).
@@ -240,16 +306,34 @@ async function make(ctx: Ctx, cmd: M.Command, argv: string[]): Promise<ExitCode>
       }),
       ctx.now
     );
-    const { entry, resumed } = await journal.open();
+    const { entry, resumed, busy } = await journal.open();
     requestId = entry.request_id;
     memo = entry.refs;
     if (resumed)
       ctx.say(
         "The same command was stopped before it finished: sending the same request again, so roor does not charge twice."
       );
+    if (busy)
+      ctx.say("The same command is running in another window; this one is a new take.");
     await journal.save();
   }
+  try {
+    return await makeWith(ctx, plan, v, requestId, memo, journal, timeoutMs, dir);
+  } finally {
+    await journal?.release();
+  }
+}
 
+async function makeWith(
+  ctx: Ctx,
+  plan: M.Plan,
+  v: Values,
+  requestId: string,
+  memo: RefMemo,
+  journal: Journal | undefined,
+  timeoutMs: number,
+  dir: string | undefined
+): Promise<ExitCode> {
   let r: ToolResult;
   try {
     const args = await resolvePlan(ctx, plan.args, memo, async (k, ref) => {
@@ -263,10 +347,13 @@ async function make(ctx: Ctx, cmd: M.Command, argv: string[]): Promise<ExitCode>
     );
   } catch (e) {
     // Refused before anything started: nothing was charged, so the next
-    // run is a new request. A lost answer keeps the entry: it may have
-    // started a take, and the next run must find it.
-    if (!(e instanceof CliError && e.code === "network") && !isTransient(e))
-      await journal?.close();
+    // run is a new request. Anything else keeps the entry: a take may
+    // have started, and the next run must find it, not pay again.
+    if (startedNothing(e)) await journal?.close();
+    else if (journal && e instanceof ToolRefusal && e.code === "unavailable")
+      ctx.say(
+        "If this keeps happening, check roor takes; to start over as a new take, add --request-id <any new id>."
+      );
     throw e;
   }
   const started = r.structured as Record<string, unknown>;
@@ -274,6 +361,9 @@ async function make(ctx: Ctx, cmd: M.Command, argv: string[]): Promise<ExitCode>
     ? ((started.takes as Take[]) ?? [])
     : [started as unknown as Take];
   const notes = (started.notes as string[] | undefined) ?? [];
+  if (!ctx.json) for (const n of notes) ctx.say(n);
+  if (!ctx.json && r.text && /request_id|charges nothing|nothing new was charged/i.test(r.text))
+    ctx.say(r.text.split("\n")[0]!);
 
   if (v.async) {
     await journal?.close();
@@ -290,6 +380,7 @@ async function make(ctx: Ctx, cmd: M.Command, argv: string[]): Promise<ExitCode>
     timeoutMs,
     say: (l) => ctx.say(l),
     now: ctx.now,
+    sleep: ctx.sleep,
   });
   return finish(ctx, takes, plan.many ? { takes, notes } : takes[0], dir, journal);
 }
@@ -347,6 +438,10 @@ async function login(ctx: Ctx, argv: string[]): Promise<ExitCode> {
         openBrowser: v["no-browser"] ? undefined : ctx.openBrowser,
       });
   const old = await readCredentials(ctx.configDir);
+  if (old && (await hasPending(ctx.configDir)))
+    ctx.say(
+      "A command that was stopped may already have started a take. After signing in again, a rerun cannot recognise it: check roor takes before running it again."
+    );
   await lockCredentials(ctx.configDir, () =>
     writeCredentials(ctx.configDir, toCredentials(d, t, ctx.now()))
   );
@@ -370,7 +465,8 @@ async function logout(ctx: Ctx, argv: string[]): Promise<ExitCode> {
   noPositionals(positionals);
   const c = await readCredentials(ctx.configDir);
   if (!c) {
-    ctx.io.out("Not signed in.");
+    if (ctx.json) printJson(ctx, { signed_out: true, was_signed_in: false });
+    else ctx.io.out("Not signed in.");
     return EXIT.OK;
   }
   let revoked = false;
@@ -379,11 +475,14 @@ async function logout(ctx: Ctx, argv: string[]): Promise<ExitCode> {
   } catch {
     revoked = false;
   }
-  await deleteCredentials(ctx.configDir);
+  // Under the lock, so a refresh running at this moment cannot write the
+  // file back.
+  await lockCredentials(ctx.configDir, () => deleteCredentials(ctx.configDir));
   if (!revoked) {
-    ctx.io.err(
-      "Signed out on this computer, but roor could not be reached to end the connection. End it in Settings > Connected apps."
-    );
+    const message =
+      "Signed out on this computer, but roor could not be reached to end the connection. End it in Settings > Connected apps.";
+    if (ctx.json) printJson(ctx, { error: { code: "network", message } });
+    ctx.io.err(message);
     return EXIT.ERROR;
   }
   if (ctx.json) printJson(ctx, { signed_out: true });
@@ -549,6 +648,7 @@ async function takeCmd(ctx: Ctx, argv: string[]): Promise<ExitCode> {
       timeoutMs: timeoutOf(v),
       say: (l) => ctx.say(l),
       now: ctx.now,
+      sleep: ctx.sleep,
     }) as [Take];
   }
   if (v.wait || dir) return finish(ctx, [t], t, dir);
@@ -639,14 +739,16 @@ async function workspace(ctx: Ctx, argv: string[]): Promise<ExitCode> {
     const w = ws.find((x) => x.id === id);
     if (!w) throw new CliError(`You are not in a workspace with id ${id}. See: roor workspace list`, EXIT.ERROR, "not_found");
     await writeSettings(ctx.configDir, { ...settings, workspace_id: w.id, workspace_name: w.name });
-    ctx.io.out(`Takes now charge ${w.name}'s wallet. Back to your own: roor workspace clear`);
+    if (ctx.json) printJson(ctx, { workspace_id: w.id, workspace_name: w.name });
+    else ctx.io.out(`Takes now charge ${w.name}'s wallet. Back to your own: roor workspace clear`);
     return EXIT.OK;
   }
   if (sub === "clear") {
     if (id) throw usage(`Unexpected: ${id}`);
     const { workspace_id: _w, workspace_name: _n, ...rest2 } = settings;
     await writeSettings(ctx.configDir, rest2);
-    ctx.io.out("Takes now charge your own wallet.");
+    if (ctx.json) printJson(ctx, { workspace_id: null });
+    else ctx.io.out("Takes now charge your own wallet.");
     return EXIT.OK;
   }
   throw usage("roor workspace list | use <id> | clear");

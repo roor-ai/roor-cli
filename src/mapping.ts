@@ -120,8 +120,8 @@ export const video: Command = {
     const prompt = one(pos, "prompt")!;
     if (v.audio && v["no-audio"])
       throw usage("Use --audio or --no-audio, not both.");
-    const extend = str(v, "extend");
-    const edit = str(v, "edit");
+    const extend = str(v, "extend")?.replace(/^take:/, "");
+    const edit = str(v, "edit")?.replace(/^take:/, "");
     if (extend && edit) throw usage("Use --extend or --edit, not both.");
     let duration: number | "auto" | undefined;
     const d = str(v, "duration");
