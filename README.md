@@ -102,7 +102,7 @@ On anything that makes a take:
 | Flag | |
 | --- | --- |
 | `-o, --output <dir>` | wait, then save the files there as `roor-<take>.<ext>` (never over an existing file) |
-| `--async` | print the take id and return at once |
+| `--async` | print the take id and return at once (pictures still wait up to 40 s on roor's side first) |
 | `--dry-run` | print the price; nothing is spent |
 | `--timeout <s>` | how long to wait (default 600) |
 | `--workspace <id>` | charge a workspace's wallet (`roor workspace use` sets a default) |
@@ -121,7 +121,7 @@ Every command that spends sends one `request_id`, and keeps it across its own re
 | Code | Meaning |
 | --- | --- |
 | 0 | done |
-| 1 | error (network, not found, rate limited, …) |
+| 1 | error (network, not found, rate limited, roor has switched app access off, …) |
 | 2 | usage: a flag or value is wrong |
 | 3 | sign-in needed: run `roor login` |
 | 4 | not enough credits (the message says how to top up) |

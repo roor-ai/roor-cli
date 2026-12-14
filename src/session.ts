@@ -11,7 +11,7 @@ import {
   type Credentials,
 } from "./credentials.js";
 import { CliError, EXIT, exitForToolCode, signInNeeded } from "./exit.js";
-import { networkMessage, USER_AGENT, type Fetch } from "./http.js";
+import { fetchWithTimeout, networkMessage, USER_AGENT, type Fetch } from "./http.js";
 import { refreshTokens } from "./oauth.js";
 import { VERSION } from "./version.js";
 
@@ -138,6 +138,7 @@ export function sdkError(e: unknown, host: string): CliError {
     return signInNeeded(
       "This sign-in is not allowed to do that. Run roor login and approve everything it asks."
     );
+  if (status === 404) return switchedOff(host);
   if (status === 429)
     return new CliError("Too many requests. Wait a minute and try again.", EXIT.ERROR, "network");
   if (status !== undefined && status >= 500)
@@ -147,6 +148,45 @@ export function sdkError(e: unknown, host: string): CliError {
   if (/timed? ?out/i.test(msg))
     return new CliError(`roor did not answer in time (${host}). Try again.`, EXIT.ERROR, "network");
   return new CliError(networkMessage(e, host), EXIT.ERROR, "network");
+}
+
+/**
+ * roor answers 404 on every app address while its app access is switched
+ * off (the studio's kill switch). Not worth a retry with the same request.
+ */
+export function switchedOff(host: string): CliError {
+  return new CliError(
+    `roor has switched off access for apps and the CLI for now (${host} answered 404). Try again later.`,
+    EXIT.ERROR,
+    "off"
+  );
+}
+
+/**
+ * The status a plain POST to the server gets, or undefined when it can't
+ * be reached. Used only after a failed connect: the SDK reports a 404
+ * during version negotiation as a negotiation failure without the status.
+ */
+async function probeStatus(f: Fetch, url: string): Promise<number | undefined> {
+  try {
+    const res = await fetchWithTimeout(
+      f,
+      url,
+      {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          accept: "application/json, text/event-stream",
+        },
+        body: "{}",
+      },
+      10_000
+    );
+    await res.body?.cancel().catch(() => {});
+    return res.status;
+  } catch {
+    return undefined;
+  }
 }
 
 /** The real thing: the official MCP client over Streamable HTTP. */
@@ -173,6 +213,9 @@ export async function connectTools(
     await client.connect(transport);
   } catch (e) {
     await client.close().catch(() => {});
+    if ((e as { code?: unknown })?.code === "ERA_NEGOTIATION_FAILED") {
+      if ((await probeStatus(f, url)) === 404) throw switchedOff(host);
+    }
     throw sdkError(e, host);
   }
   return {

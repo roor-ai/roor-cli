@@ -27,7 +27,8 @@ Look
 
 On anything that makes a take
   -o, --output <dir>   wait, then save the files there
-  --async              print the take id and return at once
+  --async              print the take id and return at once (pictures still
+                       wait up to 40 s on roor's side first)
   --dry-run            show the price only; nothing is spent
   --timeout <s>        how long to wait (default 600)
   --workspace <id>     charge a workspace's wallet
