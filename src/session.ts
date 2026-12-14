@@ -191,10 +191,13 @@ export async function connectTools(
         isError?: boolean;
         content?: { type: string; text?: string }[];
       };
-      const text = (res.content ?? [])
-        .filter((c) => c.type === "text" && typeof c.text === "string")
-        .map((c) => c.text)
-        .join("\n");
+      // The first text block is roor's one-line summary; the server
+      // repeats the structured answer as JSON in a second text block for
+      // apps that show the model only text, which the CLI does not need.
+      const text =
+        (res.content ?? []).find(
+          (c) => c.type === "text" && typeof c.text === "string"
+        )?.text ?? "";
       if (res.isError)
         throw new ToolRefusal(
           res.structuredContent ?? { code: "error", message: text }
