@@ -145,7 +145,45 @@ export interface Asset {
   bytes?: number;
 }
 
-/** Brief 4.7: create_upload → PUT the bytes → complete_upload. */
+/** What create_upload answers. part_size/part_count are absent on old servers. */
+interface UploadSlot {
+  upload_url: string;
+  method?: string;
+  headers?: Record<string, string>;
+  part_size?: number;
+  part_count?: number;
+  key: string;
+}
+
+/** Parts in flight at once, and tries per part. */
+const PARALLEL_PARTS = 3;
+const PART_TRIES = 3;
+
+/**
+ * The parts to send: n from 1, each part_size bytes except the last.
+ * One part (or a server that names no parts) is one PUT to upload_url.
+ */
+export function uploadParts(
+  slot: UploadSlot,
+  size: number
+): { url: string; start: number; end: number }[] {
+  const count = slot.part_count ?? 1;
+  const partSize = slot.part_size ?? size;
+  if (count <= 1) return [{ url: slot.upload_url, start: 0, end: size }];
+  if (!(partSize > 0) || partSize * (count - 1) >= size || partSize * count < size)
+    throw new CliError(
+      "roor's upload answer did not add up. Update roor (npm i -g @roor-ai/cli) and try again.",
+      EXIT.ERROR,
+      "error"
+    );
+  return Array.from({ length: count }, (_, i) => ({
+    url: `${slot.upload_url}/${i + 1}`,
+    start: i * partSize,
+    end: Math.min(size, (i + 1) * partSize),
+  }));
+}
+
+/** Brief 4.7: create_upload → PUT the bytes (in parts) → complete_upload. */
 export async function uploadFile(
   tools: Tools,
   path: string,
@@ -173,39 +211,71 @@ export async function uploadFile(
       mime,
       bytes: size,
     })
-  ).structured as {
-    upload_url: string;
-    method?: string;
-    headers?: Record<string, string>;
-    key: string;
+  ).structured as unknown as UploadSlot;
+  const parts = uploadParts(slot, size);
+  const file = await openAsBlob(abs);
+  const name = basename(abs);
+
+  /**
+   * One part, tried again after a dropped connection or a server error.
+   * A 4xx is final: the address has expired or the upload was aborted
+   * (a wrong size or type aborts the whole upload), so a retry cannot help.
+   */
+  const sendPart = async (p: (typeof parts)[number]) => {
+    for (let attempt = 1; ; attempt++) {
+      let res: Response | undefined;
+      let lost: unknown;
+      try {
+        // The address is the permission, so no token goes with it.
+        res = await fetchWithTimeout(
+          f,
+          p.url,
+          {
+            method: slot.method ?? "PUT",
+            headers: slot.headers ?? { "content-type": mime },
+            body: file.slice(p.start, p.end),
+          },
+          10 * 60_000
+        );
+      } catch (e) {
+        lost = e;
+      }
+      if (res?.ok) return;
+      const retry = lost !== undefined || (res !== undefined && res.status >= 500);
+      if (retry && attempt < PART_TRIES) {
+        await new Promise((r) => setTimeout(r, 500 * attempt));
+        continue;
+      }
+      if (lost !== undefined)
+        throw new CliError(networkMessage(lost, "roor's file storage"), EXIT.ERROR, "network");
+      throw new CliError(
+        res!.status === 403
+          ? `Uploading ${name} took too long or was refused. Try again.`
+          : `Uploading ${name} failed (${res!.status}). Try again.`,
+        EXIT.ERROR,
+        "network"
+      );
+    }
   };
-  const body = await openAsBlob(abs);
-  let res: Response;
-  try {
-    // A presigned address: it carries its own permission, so no token.
-    res = await fetchWithTimeout(
-      f,
-      slot.upload_url,
-      {
-        method: slot.method ?? "PUT",
-        headers: slot.headers ?? { "content-type": mime },
-        body,
-      },
-      30 * 60_000
-    );
-  } catch (e) {
-    throw new CliError(
-      networkMessage(e, "roor's file storage"),
-      EXIT.ERROR,
-      "network"
-    );
-  }
-  if (!res.ok)
-    throw new CliError(
-      `Uploading ${basename(abs)} failed (${res.status}). Try again.`,
-      EXIT.ERROR,
-      "network"
-    );
+
+  // A few parts at a time; the first failure stops the rest.
+  let next = 0;
+  let failed: unknown;
+  const lane = async () => {
+    while (failed === undefined && next < parts.length) {
+      const p = parts[next++]!;
+      try {
+        await sendPart(p);
+      } catch (e) {
+        failed ??= e;
+      }
+    }
+  };
+  await Promise.all(
+    Array.from({ length: Math.min(PARALLEL_PARTS, parts.length) }, lane)
+  );
+  if (failed !== undefined) throw failed;
+
   const done = (await tools.call("complete_upload", { key: slot.key }))
     .structured as { asset: Asset };
   return done.asset;

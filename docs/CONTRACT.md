@@ -48,7 +48,7 @@ All clients are public (no client secret); the CLI's client id is `roor-cli`. Sc
 | `cancel_generation` | `id` | the take after cancelling |
 | `list_assets` | `kind?`, `limit?`, `cursor?` | library files, `next_cursor` |
 | `import_asset` | `url`, `name?` | `{ asset }` |
-| `create_upload` | `filename`, `mime`, `bytes` | a presigned `upload_url` (PUT, valid minutes), `headers`, `key` |
+| `create_upload` | `filename`, `mime`, `bytes` | roor's `upload_url` (valid 5 minutes), `headers`, `part_size`, `part_count`, `key` (opaque). PUT part n of `part_count` to `upload_url/n`, each `part_size` bytes but the last; with one part, PUT the file to `upload_url`. A part of the wrong size or type aborts the upload. Older servers name no parts: one PUT. |
 | `complete_upload` | `key` | `{ asset }` (completing twice gives one file) |
 
 A reference, frame or source is `{ asset_id }` or `{ generation_id, index? }` and must be the caller's. The take object is in the README.
